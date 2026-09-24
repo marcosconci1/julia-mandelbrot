@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Internal planning/working folders (not part of the package)
+openspec/
+.claude/
+.codex/
+.agents/
