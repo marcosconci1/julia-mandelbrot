@@ -8,6 +8,7 @@ venv/
 
 # Internal planning/working folders (not part of the package)
 openspec/
+graphify-out/
 .claude/
 .codex/
 .agents/
