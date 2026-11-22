@@ -11,6 +11,7 @@ from typing import Any
 
 from . import __version__
 from .data_adapters import BinanceAdapter, YahooFinanceAdapter
+from .report import write_report
 from .validation import run_validation
 
 
@@ -74,6 +75,42 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="End date in YYYY-MM-DD format.",
     )
+
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Render the self-contained HTML regime-indicator report.",
+    )
+    report_parser.add_argument(
+        "--source",
+        choices=("binance", "yahoo"),
+        required=True,
+        help="Price data source adapter ('binance' or 'yahoo').",
+    )
+    report_parser.add_argument(
+        "--ticker",
+        required=True,
+        help="Instrument symbol or ticker (e.g. BTCUSDT or SPY).",
+    )
+    report_parser.add_argument(
+        "--start",
+        required=True,
+        help="Start date in YYYY-MM-DD format.",
+    )
+    report_parser.add_argument(
+        "--end",
+        required=True,
+        help="End date in YYYY-MM-DD format.",
+    )
+    report_parser.add_argument(
+        "--out",
+        default="./julia-report.html",
+        help="Output HTML file path (default: ./julia-report.html).",
+    )
+    report_parser.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="Skip running the section-7 validation suite.",
+    )
     return parser
 
 
@@ -86,6 +123,14 @@ def main(argv: list[str] | None = None) -> None:
         prices = _fetch_prices(args.source, args.ticker, args.start, args.end)
         verdicts = run_validation(prices)
         print(json.dumps(_sanitize_for_json(verdicts), indent=2, sort_keys=True))
+        return
+
+    if args.command == "report":
+        prices = _fetch_prices(args.source, args.ticker, args.start, args.end)
+        prices.data.attrs["ticker"] = args.ticker.upper()
+        verdicts = None if args.no_validate else run_validation(prices)
+        out_path = write_report(prices, args.out, validated=verdicts, ticker=args.ticker)
+        print(out_path)
         return
 
     print(f"julia-mandelbrot {__version__}")
