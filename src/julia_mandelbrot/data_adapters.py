@@ -20,6 +20,11 @@ import pandas as pd
 _COLUMNS = ("Open", "High", "Low", "Close", "Volume")
 _YAHOO_ROOT = "https://query1.finance.yahoo.com/v8/finance/chart/"
 _BINANCE_URL = "https://api.binance.com/api/v3/klines"
+_BINANCE_PAGE_SIZE = 500
+_BINANCE_MAX_REQUESTS = 50
+_DAY_MS = 86_400_000
+_TRADING_DAYS_PER_CALENDAR_DAY = 252.0 / 365.25
+_YAHOO_MIN_COVERAGE_RATIO = 0.90
 
 
 class DataAdapterError(ValueError):
@@ -68,8 +73,14 @@ class _CachedAdapter:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
         self.max_age_days = float(max_age_days)
 
-    def _cache_path(self, ticker: str, interval: str) -> Path:
-        identity = f"{self.source}\0{ticker.upper()}\0{interval}"
+    def _cache_path(
+        self,
+        ticker: str,
+        interval: str,
+        start: date | datetime | str = "",
+        end: date | datetime | str = "",
+    ) -> Path:
+        identity = f"{self.source}\0{ticker.upper()}\0{interval}\0{start}\0{end}"
         key = hashlib.sha256(identity.encode()).hexdigest()
         return self.cache_dir / f"{key}.csv"
 
@@ -83,8 +94,17 @@ class _CachedAdapter:
         max_age_days: float | None = None,
         refresh: bool = False,
     ) -> PriceSeries:
-        """Return cached prices when fresh, otherwise fetch and atomically cache."""
-        path = self._cache_path(ticker, interval)
+        """Return cached prices when fresh, otherwise fetch and atomically cache.
+
+        Cache-key semantics:
+        Each cache file is keyed by the SHA-256 digest of
+        ``f"{source}\\0{ticker.upper()}\\0{interval}\\0{start}\\0{end}"``.
+        Including ``start`` and ``end`` in the key fixes the 2026-11-22 cache-key
+        collision defect where hashing only ``source + ticker + interval`` caused
+        subsequent requests for different date windows to silently receive the
+        first request's cached CSV.
+        """
+        path = self._cache_path(ticker, interval, start, end)
         age_limit = self.max_age_days if max_age_days is None else max_age_days
         if age_limit < 0:
             raise ValueError("max_age_days must be non-negative")
@@ -149,7 +169,16 @@ class YahooFinanceAdapter(_CachedAdapter):
     source = "yahoo"
 
     def fetch(self, ticker: str, start: date | datetime | str, end: date | datetime | str, *, interval: str = "1d") -> PriceSeries:
-        params = urlencode({"interval": interval, "period1": _epoch(start), "period2": _epoch(end)})
+        """Fetch daily OHLCV bars from Yahoo Finance for ``[start, end]``.
+
+        Yahoo's v8 chart endpoint returns the full requested range in a single
+        response without pagination, so this method verifies that the returned
+        timestamps cover at least 90% of the requested trading days and fails
+        loudly with :class:`DataAdapterError` if the response is truncated.
+        """
+        start_epoch = _epoch(start)
+        end_epoch = _epoch(end)
+        params = urlencode({"interval": interval, "period1": start_epoch, "period2": end_epoch})
         payload = _http_json(f"{_YAHOO_ROOT}{ticker}?{params}")
         try:
             result = payload["chart"]["result"][0]
@@ -166,6 +195,21 @@ class YahooFinanceAdapter(_CachedAdapter):
             raise DataAdapterError(f"Malformed Yahoo response for {ticker}: {description or exc}") from exc
         if frame.empty:
             raise DataAdapterError(f"Yahoo response contains no usable OHLC rows for {ticker}")
+
+        requested_days = max(0.0, (end_epoch - start_epoch) / 86400.0)
+        requested_trading_days = int(requested_days * _TRADING_DAYS_PER_CALENDAR_DAY)
+        span_days = max(0.0, (max(timestamps) - min(timestamps)) / 86400.0) + 1.0
+        covered_trading_days = min(float(len(frame)), span_days * _TRADING_DAYS_PER_CALENDAR_DAY)
+        if (
+            requested_trading_days > 0
+            and covered_trading_days < _YAHOO_MIN_COVERAGE_RATIO * requested_trading_days
+            and len(timestamps) < requested_trading_days
+        ):
+            raise DataAdapterError(
+                f"Yahoo returned incomplete date coverage for {ticker}: "
+                f"{len(timestamps)} timestamps covering {covered_trading_days:.1f} "
+                f"of {requested_trading_days} requested trading days (<90%)"
+            )
         return PriceSeries(frame, self.source)
 
 
@@ -173,23 +217,64 @@ class BinanceAdapter(_CachedAdapter):
     """Daily cryptocurrency klines from Binance's public API."""
 
     source = "binance"
+    page_size = _BINANCE_PAGE_SIZE
+    max_requests = _BINANCE_MAX_REQUESTS
 
     def fetch(self, ticker: str, start: date | datetime | str, end: date | datetime | str, *, interval: str = "1d") -> PriceSeries:
-        params = urlencode({"symbol": ticker.upper(), "interval": interval, "startTime": _epoch(start) * 1000, "endTime": _epoch(end) * 1000})
-        payload = _http_json(f"{_BINANCE_URL}?{params}")
-        try:
-            if not isinstance(payload, list) or not payload:
-                raise DataAdapterError(f"Binance returned no price rows for {ticker}")
-            rows = []
-            dates = []
-            for item in payload:
-                if not isinstance(item, list) or len(item) < 6:
-                    raise DataAdapterError(f"Malformed Binance kline for {ticker}")
-                dates.append(pd.to_datetime(item[0], unit="ms", utc=True))
-                rows.append([float(item[i]) for i in (1, 2, 3, 4, 5)])
-            frame = pd.DataFrame(rows, columns=_COLUMNS, index=pd.DatetimeIndex(dates))
-        except DataAdapterError:
-            raise
-        except (TypeError, ValueError, IndexError) as exc:
-            raise DataAdapterError(f"Malformed Binance response for {ticker}: {exc}") from exc
+        """Fetch and paginate daily klines from Binance for ``[start, end]``.
+
+        Pagination note (fixes 2026-11-22 truncation defect):
+        Binance's ``/api/v3/klines`` endpoint caps each response at ~500 rows by
+        default, which previously caused multi-year requests to silently return
+        only the first ~500 daily bars. This method loops requests by advancing
+        ``startTime`` to the last received open timestamp plus one day
+        (``86_400_000`` ms) until the API returns fewer rows than ``page_size``
+        (500) or ``endTime`` is covered. Total requests per ``fetch`` call are
+        capped at ``max_requests`` (50, covering ~68 years of daily bars);
+        exceeding the cap raises :class:`DataAdapterError`.
+        """
+        start_ms = _epoch(start) * 1000
+        end_ms = _epoch(end) * 1000
+        next_start_ms = start_ms
+        rows: list[list[float]] = []
+        dates: list[pd.Timestamp] = []
+
+        for _ in range(self.max_requests):
+            params = urlencode(
+                {
+                    "symbol": ticker.upper(),
+                    "interval": interval,
+                    "startTime": next_start_ms,
+                    "endTime": end_ms,
+                }
+            )
+            payload = _http_json(f"{_BINANCE_URL}?{params}")
+            try:
+                if not isinstance(payload, list) or (not payload and not rows):
+                    raise DataAdapterError(f"Binance returned no price rows for {ticker}")
+                if not payload:
+                    break
+                last_open_ms = next_start_ms
+                for item in payload:
+                    if not isinstance(item, list) or len(item) < 6:
+                        raise DataAdapterError(f"Malformed Binance kline for {ticker}")
+                    last_open_ms = int(item[0])
+                    dates.append(pd.to_datetime(item[0], unit="ms", utc=True))
+                    rows.append([float(item[i]) for i in (1, 2, 3, 4, 5)])
+            except DataAdapterError:
+                raise
+            except (TypeError, ValueError, IndexError) as exc:
+                raise DataAdapterError(f"Malformed Binance response for {ticker}: {exc}") from exc
+
+            if len(payload) < self.page_size:
+                break
+            next_start_ms = last_open_ms + _DAY_MS
+            if next_start_ms > end_ms:
+                break
+        else:
+            raise DataAdapterError(
+                f"Binance pagination exceeded {self.max_requests} requests for {ticker}"
+            )
+
+        frame = pd.DataFrame(rows, columns=_COLUMNS, index=pd.DatetimeIndex(dates))
         return PriceSeries(frame, self.source)
