@@ -11,6 +11,9 @@ from typing import Any
 
 from . import __version__
 from .data_adapters import BinanceAdapter, YahooFinanceAdapter
+from .diagnose import build_bundle
+from .doctor import run_doctor
+from .journal import log_event
 from .report import write_report
 from .validation import run_validation
 
@@ -111,6 +114,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip running the section-7 validation suite.",
     )
+
+    subparsers.add_parser(
+        "doctor",
+        help="Run per-item local environment and dependency checks.",
+    )
+    subparsers.add_parser(
+        "diagnose",
+        help="Print a redacted diagnostic bundle for bug reports.",
+    )
     return parser
 
 
@@ -118,6 +130,16 @@ def main(argv: list[str] | None = None) -> None:
     """Parse CLI arguments and run the requested command or print version and usage."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "doctor":
+        exit_code = run_doctor()
+        if exit_code != 0:
+            raise SystemExit(exit_code)
+        return
+
+    if args.command == "diagnose":
+        print(build_bundle())
+        return
 
     if args.command == "validate":
         prices = _fetch_prices(args.source, args.ticker, args.start, args.end)
@@ -130,6 +152,12 @@ def main(argv: list[str] | None = None) -> None:
         prices.data.attrs["ticker"] = args.ticker.upper()
         verdicts = None if args.no_validate else run_validation(prices)
         out_path = write_report(prices, args.out, validated=verdicts, ticker=args.ticker)
+        log_event(
+            "report",
+            ticker=args.ticker,
+            rows=len(prices.data),
+            out=Path(out_path).name,
+        )
         print(out_path)
         return
 
